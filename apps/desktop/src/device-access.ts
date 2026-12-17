@@ -16,6 +16,7 @@ export const ACCESS_TOKEN_RENEW_MARGIN_MS = 60_000;
 export const BROWSER_COOKIE_REMINT_MARGIN_MS = 15 * 60_000;
 const MIN_KEEP_ALIVE_DELAY_MS = 5_000;
 const KEEP_ALIVE_RETRY_DELAY_MS = 30_000;
+const DEVICE_SESSION_REQUEST_TIMEOUT_MS = 20_000;
 
 const storedDeviceCredentialSchema = z
   .object({
@@ -50,7 +51,12 @@ export interface DeviceCredentialStore {
   canPersist(): boolean;
   read(origin: string): Promise<StoredDeviceCredential | null>;
   write(origin: string, credential: StoredDeviceCredential): Promise<void>;
+  writeIfCurrent(
+    origin: string,
+    credential: StoredDeviceCredential,
+  ): Promise<boolean>;
   remove(origin: string): Promise<void>;
+  removeIfCurrent(origin: string, credentialId: string): Promise<void>;
 }
 
 const defaultFs: DeviceCredentialFs = {
@@ -121,11 +127,32 @@ export function createDeviceCredentialStore(args: {
         });
       });
     },
+    writeIfCurrent(origin, credential) {
+      return serialized(async () => {
+        const key = new URL(origin).origin;
+        const file = await readAll();
+        if (file.origins[key]?.credentialId !== credential.credentialId) {
+          return false;
+        }
+        await writeAll({ origins: { ...file.origins, [key]: credential } });
+        return true;
+      });
+    },
     remove(origin) {
       return serialized(async () => {
         const file = await readAll();
         const origins = { ...file.origins };
         delete origins[new URL(origin).origin];
+        await writeAll({ origins });
+      });
+    },
+    removeIfCurrent(origin, credentialId) {
+      return serialized(async () => {
+        const key = new URL(origin).origin;
+        const file = await readAll();
+        if (file.origins[key]?.credentialId !== credentialId) return;
+        const origins = { ...file.origins };
+        delete origins[key];
         await writeAll({ origins });
       });
     },
@@ -313,7 +340,10 @@ async function renewAccessToken(args: {
   if (!response.ok) {
     const body = await errorBody(response);
     if (response.status === 401 && body.code === "unauthenticated") {
-      await args.store.remove(args.origin);
+      await args.store.removeIfCurrent(
+        args.origin,
+        args.credential.credentialId,
+      );
       return { kind: "revoked" };
     }
     return { kind: "failed", detail: `${body.code}: ${body.message}` };
@@ -327,7 +357,12 @@ async function renewAccessToken(args: {
     accessToken: parsed.data.accessToken,
     accessTokenExpiresAt: parsed.data.accessTokenExpiresAt,
   };
-  await args.store.write(args.origin, credential);
+  if (!(await args.store.writeIfCurrent(args.origin, credential))) {
+    return {
+      kind: "failed",
+      detail: "this computer signed in again while the old sign-in renewed",
+    };
+  }
   return { kind: "renewed", credential };
 }
 
@@ -377,7 +412,7 @@ export async function refreshDeviceSession(args: {
     if (!response.ok) {
       const body = await errorBody(response);
       if (response.status === 401 && body.code === "unauthenticated") {
-        await args.store.remove(origin);
+        await args.store.removeIfCurrent(origin, credential.credentialId);
         return { kind: "revoked" };
       }
       return { kind: "failed", detail: `${body.code}: ${body.message}` };
@@ -446,6 +481,7 @@ export function createDeviceSessionKeeper(args: {
   let cancelTimer: (() => void) | null = null;
   let stopped = false;
   let inFlight: Promise<DeviceSessionOutcome> | null = null;
+  let renewing: Promise<DeviceSessionOutcome> | null = null;
 
   const scheduleNext = (delayMs: number): void => {
     cancelTimer?.();
@@ -455,15 +491,34 @@ export function createDeviceSessionKeeper(args: {
     }, delayMs);
   };
 
-  const run = async (): Promise<DeviceSessionOutcome> => {
-    const outcome = await refreshDeviceSession({
-      cookieExpiresAt,
-      cookieJar: args.cookieJar,
-      fetchImpl: args.fetchImpl,
-      now: args.now,
-      origin,
-      store: args.store,
+  const refreshWithDeadline = (): Promise<DeviceSessionOutcome> => {
+    const controller = new AbortController();
+    let cancelDeadline = (): void => {};
+    const deadline = new Promise<DeviceSessionOutcome>((resolve) => {
+      cancelDeadline = args.schedule(() => {
+        controller.abort();
+        resolve({
+          kind: "failed",
+          detail: `no answer within ${DEVICE_SESSION_REQUEST_TIMEOUT_MS / 1000}s`,
+        });
+      }, DEVICE_SESSION_REQUEST_TIMEOUT_MS);
     });
+    return Promise.race([
+      refreshDeviceSession({
+        cookieExpiresAt,
+        cookieJar: args.cookieJar,
+        fetchImpl: (input, init) =>
+          args.fetchImpl(input, { ...init, signal: controller.signal }),
+        now: args.now,
+        origin,
+        store: args.store,
+      }),
+      deadline,
+    ]).finally(() => cancelDeadline());
+  };
+
+  const run = async (): Promise<DeviceSessionOutcome> => {
+    const outcome = await refreshWithDeadline();
     if (stopped) return outcome;
     switch (outcome.kind) {
       case "active":
@@ -504,10 +559,16 @@ export function createDeviceSessionKeeper(args: {
   return {
     origin,
     refresh,
-    async renewBrowserSession() {
-      if (inFlight !== null) await inFlight;
-      cookieExpiresAt = null;
-      return refresh();
+    renewBrowserSession() {
+      if (renewing !== null) return renewing;
+      renewing = (async () => {
+        if (inFlight !== null) await inFlight;
+        cookieExpiresAt = null;
+        return refresh();
+      })().finally(() => {
+        renewing = null;
+      });
+      return renewing;
     },
     stop() {
       stopped = true;

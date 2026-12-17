@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 
 import type { BbDesktopRenewServerSessionResult } from "@bb/desktop-contract";
+import { APP_SHELL_ACCESS_ELEMENT_ID } from "@bb/server-contract";
 import {
   act,
   cleanup,
@@ -10,6 +11,7 @@ import {
   waitFor,
 } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { readAccessStateFromAppShell } from "@/lib/access-state";
 import { createQueryClientTestHarness } from "@/test/queryClientTestHarness";
 import { PairingScreen } from "./PairingScreen";
 
@@ -133,5 +135,97 @@ describe("PairingScreen in the desktop app", () => {
 
     expect(await screen.findByLabelText("Pairing code")).toBeTruthy();
     expect(replace).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("PairingScreen in the desktop app, after a renewal reload", () => {
+  function loadSignedInAppShell(): void {
+    const element = document.createElement("script");
+    element.id = APP_SHELL_ACCESS_ELEMENT_ID;
+    element.type = "application/json";
+    element.textContent = JSON.stringify({ authenticated: true });
+    document.body.append(element);
+    expect(readAccessStateFromAppShell(document)).toBe("signed-in");
+  }
+
+  it("renews again on a later sign-out once the reload signed the window back in", async () => {
+    const replace = stubLocation();
+    installDesktopApp(async () => ({ outcome: "renewed" }));
+    renderPairingScreen();
+    await waitFor(() => expect(replace).toHaveBeenCalledTimes(1));
+    cleanup();
+    loadSignedInAppShell();
+
+    renderPairingScreen();
+
+    await waitFor(() => expect(replace).toHaveBeenCalledTimes(2));
+    expect(screen.queryByLabelText("Pairing code")).toBeNull();
+  });
+
+  it("keeps the code form after a reload that didn't sign the window back in, however long ago it was", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const replace = stubLocation();
+    installDesktopApp(async () => ({ outcome: "renewed" }));
+    renderPairingScreen();
+    await waitFor(() => expect(replace).toHaveBeenCalledTimes(1));
+    cleanup();
+    vi.setSystemTime(Date.now() + 10 * 60_000);
+
+    renderPairingScreen();
+
+    expect(await screen.findByLabelText("Pairing code")).toBeTruthy();
+    expect(replace).toHaveBeenCalledTimes(1);
+  });
+
+  it("shows the code form instead of reloading when the window can't remember the reload", async () => {
+    const replace = stubLocation();
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new DOMException("full", "QuotaExceededError");
+    });
+    installDesktopApp(async () => ({ outcome: "renewed" }));
+
+    renderPairingScreen();
+
+    expect(await screen.findByLabelText("Pairing code")).toBeTruthy();
+    expect(replace).not.toHaveBeenCalled();
+  });
+
+  it("keeps a message link when it reloads", async () => {
+    const replace = vi.fn();
+    vi.spyOn(window, "location", "get").mockReturnValue({
+      ...window.location,
+      pathname: "/threads/thr_1",
+      search: "",
+      hash: "#msg=42",
+      replace,
+    });
+    installDesktopApp(async () => ({ outcome: "renewed" }));
+
+    renderPairingScreen();
+
+    await waitFor(() =>
+      expect(replace).toHaveBeenCalledWith("/threads/thr_1#msg=42"),
+    );
+  });
+
+  it("stops trying once the person chooses to sign in with a code", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    stubLocation();
+    const renewServerSession = vi.fn<RenewServerSession>(async () => ({
+      outcome: "failed",
+    }));
+    installDesktopApp(renewServerSession);
+    renderPairingScreen();
+    await act(async () => {});
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Sign in with a code instead" }),
+    );
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5 * 60_000);
+    });
+
+    expect(renewServerSession).toHaveBeenCalledTimes(1);
+    expect(screen.getByLabelText("Pairing code")).toBeTruthy();
   });
 });

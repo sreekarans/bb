@@ -9,7 +9,12 @@ import {
   useState,
   type FormEvent,
 } from "react";
-import { PAIR_ROUTE_PATH, type AccessSignOutReason } from "@/lib/access-state";
+import {
+  PAIR_ROUTE_PATH,
+  isSessionRenewalReloadPending,
+  rememberSessionRenewalReload,
+  type AccessSignOutReason,
+} from "@/lib/access-state";
 import { getBbDesktopInfo } from "@/lib/bb-desktop";
 import { getNativeShell, type NativeShell } from "@/lib/native-shell";
 import {
@@ -29,8 +34,8 @@ interface PairingScreenProps {
 }
 
 function returnPath(): string {
-  const { pathname, search } = window.location;
-  return pathname === PAIR_ROUTE_PATH ? "/" : `${pathname}${search}`;
+  const { pathname, search, hash } = window.location;
+  return pathname === PAIR_ROUTE_PATH ? "/" : `${pathname}${search}${hash}`;
 }
 
 const renewedSessionSchema = z.object({ renewed: z.boolean() });
@@ -79,33 +84,11 @@ function NativeShellSignIn({ shell }: { shell: NativeShell }) {
 type RenewDesktopSession = () => Promise<BbDesktopRenewServerSessionResult>;
 
 const DESKTOP_SESSION_RETRY_DELAY_MS = 10_000;
-const DESKTOP_RENEWAL_RELOAD_KEY = "bb.desktop-session-renewal-reload";
-const DESKTOP_RENEWAL_RELOAD_GUARD_MS = 60_000;
 
 function desktopSessionRenewer(): RenewDesktopSession | null {
   const desktop = getBbDesktopInfo();
   if (desktop?.renewServerSession === undefined) return null;
   return desktop.renewServerSession.bind(desktop);
-}
-
-function reloadedAfterRenewalMomentsAgo(): boolean {
-  try {
-    const reloadedAt = Number(
-      window.sessionStorage.getItem(DESKTOP_RENEWAL_RELOAD_KEY),
-    );
-    return Date.now() - reloadedAt < DESKTOP_RENEWAL_RELOAD_GUARD_MS;
-  } catch {
-    return false;
-  }
-}
-
-function rememberRenewalReload(): void {
-  try {
-    window.sessionStorage.setItem(
-      DESKTOP_RENEWAL_RELOAD_KEY,
-      String(Date.now()),
-    );
-  } catch {}
 }
 
 function DesktopReconnecting({
@@ -132,11 +115,11 @@ function DesktopReconnecting({
             retryTimer = setTimeout(attempt, DESKTOP_SESSION_RETRY_DELAY_MS);
           } else if (
             outcome === "signed-out" ||
-            reloadedAfterRenewalMomentsAgo()
+            isSessionRenewalReloadPending() ||
+            !rememberSessionRenewalReload()
           ) {
             onSignedOut();
           } else {
-            rememberRenewalReload();
             window.location.replace(returnPath());
           }
         });

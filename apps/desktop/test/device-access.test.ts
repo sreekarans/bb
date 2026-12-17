@@ -1,5 +1,5 @@
 import { createNodeDpopSigner, generateDpopPrivateJwk } from "@bb/sdk/node";
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it, vi, type Mock } from "vitest";
 import { z } from "zod";
 import {
   createDeviceCredentialStore,
@@ -382,5 +382,149 @@ describe("renewing the window's session when it lands on the sign-in screen", ()
     expect(serverSessionRenewalResult(null)).toEqual({
       outcome: "signed-out",
     });
+  });
+});
+
+describe("renewals racing a new sign-in, another window or a stalled server", () => {
+  function scheduledTasks() {
+    const tasks: (() => void)[] = [];
+    return {
+      runAll() {
+        for (const task of tasks.splice(0)) task();
+      },
+      schedule(task: () => void) {
+        tasks.push(task);
+        return () => {
+          const index = tasks.indexOf(task);
+          if (index >= 0) tasks.splice(index, 1);
+        };
+      },
+    };
+  }
+
+  function firstRequestWaits() {
+    const answers: ((response: Response) => void)[] = [];
+    const fetchImpl: Mock<DeviceFetch> = vi.fn<DeviceFetch>(async () =>
+      fetchImpl.mock.calls.length === 1
+        ? new Promise<Response>((resolve) => answers.push(resolve))
+        : json({
+            token: "bbs_child",
+            cookieName: "bb_session_443",
+            expiresAt: 3_600_000,
+          }),
+    );
+    return {
+      fetchImpl,
+      answer(response: Response) {
+        const next = answers.shift();
+        if (next === undefined) throw new Error("no request is waiting");
+        next(response);
+      },
+    };
+  }
+
+  it.each([
+    [
+      "the server revokes the older sign-in",
+      json({ code: "unauthenticated", message: "revoked" }, 401),
+    ],
+    [
+      "the server renews the older sign-in",
+      json({ accessToken: "bbt_late", accessTokenExpiresAt: 3_600_000 }),
+    ],
+  ])(
+    "keeps a sign-in made with a code while an older renewal was waiting, when %s",
+    async (_case, lateAnswer) => {
+      const { store: deviceStore } = store();
+      await deviceStore.write(
+        ORIGIN,
+        credential({ credentialId: "acc_old", accessTokenExpiresAt: 0 }),
+      );
+      const network = firstRequestWaits();
+      const sessionKeeper = createDeviceSessionKeeper({
+        cookieJar: cookieJar(),
+        fetchImpl: network.fetchImpl,
+        logWarning: () => {},
+        now: () => 0,
+        onRevoked: () => {},
+        origin: ORIGIN,
+        schedule: () => () => {},
+        store: deviceStore,
+      });
+
+      const renewal = sessionKeeper.renewBrowserSession();
+      await vi.waitFor(() => expect(network.fetchImpl).toHaveBeenCalled());
+      await deviceStore.write(ORIGIN, credential({ credentialId: "acc_new" }));
+      network.answer(lateAnswer);
+      await renewal;
+
+      expect(await deviceStore.read(ORIGIN)).toMatchObject({
+        credentialId: "acc_new",
+        accessToken: "bbt_old",
+      });
+    },
+  );
+
+  it("mints one cookie when two windows ask to renew at the same time", async () => {
+    const { store: deviceStore } = store();
+    await deviceStore.write(ORIGIN, credential());
+    const fetchImpl = vi.fn<DeviceFetch>(async () =>
+      json({
+        token: "bbs_child",
+        cookieName: "bb_session_443",
+        expiresAt: 3_600_000,
+      }),
+    );
+    const jar = cookieJar();
+    const sessionKeeper = createDeviceSessionKeeper({
+      cookieJar: jar,
+      fetchImpl,
+      logWarning: () => {},
+      now: () => 0,
+      onRevoked: () => {},
+      origin: ORIGIN,
+      schedule: () => () => {},
+      store: deviceStore,
+    });
+
+    const outcomes = await Promise.all([
+      sessionKeeper.renewBrowserSession(),
+      sessionKeeper.renewBrowserSession(),
+    ]);
+
+    expect(outcomes.map((outcome) => outcome.kind)).toEqual([
+      "active",
+      "active",
+    ]);
+    expect(jar.sets).toHaveLength(1);
+  });
+
+  it("gives up on a renewal whose answer never finishes, so the window can try again", async () => {
+    const { store: deviceStore } = store();
+    await deviceStore.write(ORIGIN, credential());
+    const fetchImpl = vi.fn<DeviceFetch>(
+      async () =>
+        new Response(new ReadableStream({ start() {} }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+    );
+    const timers = scheduledTasks();
+    const sessionKeeper = createDeviceSessionKeeper({
+      cookieJar: cookieJar(),
+      fetchImpl,
+      logWarning: () => {},
+      now: () => 0,
+      onRevoked: () => {},
+      origin: ORIGIN,
+      schedule: timers.schedule,
+      store: deviceStore,
+    });
+
+    const renewal = sessionKeeper.renewBrowserSession();
+    await vi.waitFor(() => expect(fetchImpl).toHaveBeenCalled());
+    timers.runAll();
+
+    expect((await renewal).kind).toBe("failed");
   });
 });

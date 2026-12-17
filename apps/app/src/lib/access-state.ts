@@ -9,6 +9,7 @@ import { useSyncExternalStore } from "react";
 import { asHttpError } from "./http-error";
 
 export const PAIR_ROUTE_PATH = "/pair";
+const SESSION_RENEWAL_RELOAD_KEY = "bb.session-renewal-reload";
 
 export type AccessSignOutReason =
   | typeof ACCESS_UNAUTHENTICATED_ERROR_CODE
@@ -62,12 +63,38 @@ export function readAccessStateFromAppShell(doc: Document): AppShellAccess {
     return "unknown";
   }
   if (!parsed.success) return "unknown";
-  if (parsed.data.authenticated) return "signed-in";
+  if (parsed.data.authenticated) {
+    forgetSessionRenewalReload();
+    return "signed-in";
+  }
   setAccessState({
     signedIn: false,
     reason: ACCESS_UNAUTHENTICATED_ERROR_CODE,
   });
   return "signed-out";
+}
+
+export function rememberSessionRenewalReload(): boolean {
+  try {
+    window.sessionStorage.setItem(SESSION_RENEWAL_RELOAD_KEY, "pending");
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function isSessionRenewalReloadPending(): boolean {
+  try {
+    return window.sessionStorage.getItem(SESSION_RENEWAL_RELOAD_KEY) !== null;
+  } catch {
+    return false;
+  }
+}
+
+function forgetSessionRenewalReload(): void {
+  try {
+    window.sessionStorage.removeItem(SESSION_RENEWAL_RELOAD_KEY);
+  } catch {}
 }
 
 export function showPairingScreen(): void {
