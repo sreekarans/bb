@@ -115,7 +115,6 @@ function DesktopReconnecting({
             retryTimer = setTimeout(attempt, DESKTOP_SESSION_RETRY_DELAY_MS);
           } else if (
             outcome === "signed-out" ||
-            isSessionRenewalReloadPending() ||
             !rememberSessionRenewalReload()
           ) {
             onSignedOut();
@@ -169,10 +168,12 @@ function DesktopSignIn({
 export function PairingScreen(props: PairingScreenProps) {
   const shell = getNativeShell();
   const [renewDesktopSession] = useState(desktopSessionRenewer);
+  const [renewalReloadPending] = useState(isSessionRenewalReloadPending);
   if (shell?.handshake.deviceAccess === "sign-in") {
     return <NativeShellSignIn shell={shell} />;
   }
   return renewDesktopSession === null ||
+    renewalReloadPending ||
     props.reason === "credential_requires_https" ? (
     <CodePairingScreen {...props} />
   ) : (

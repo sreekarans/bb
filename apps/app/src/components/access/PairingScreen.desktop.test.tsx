@@ -267,3 +267,53 @@ describe("PairingScreen in the desktop app, waiting for an answer", () => {
     expect(renewServerSession).not.toHaveBeenCalled();
   });
 });
+
+describe("PairingScreen in the desktop app, second review round", () => {
+  it("doesn't ask the desktop app again after a renewal reload that didn't sign the window back in", async () => {
+    const replace = stubLocation();
+    const renewServerSession = vi.fn<RenewServerSession>(async () => ({
+      outcome: "renewed",
+    }));
+    installDesktopApp(renewServerSession);
+    renderPairingScreen();
+    await waitFor(() => expect(replace).toHaveBeenCalledTimes(1));
+    cleanup();
+
+    renderPairingScreen();
+
+    expect(screen.getByLabelText("Pairing code")).toBeTruthy();
+    expect(renewServerSession).toHaveBeenCalledTimes(1);
+  });
+
+  it("doesn't reload when the person chose the code form while a retry was waiting", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const replace = stubLocation();
+    let answerRetry: (
+      result: BbDesktopRenewServerSessionResult,
+    ) => void = () => {};
+    const renewServerSession = vi
+      .fn<RenewServerSession>()
+      .mockResolvedValueOnce({ outcome: "failed" })
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            answerRetry = resolve;
+          }),
+      );
+    installDesktopApp(renewServerSession);
+    renderPairingScreen();
+    await act(async () => {});
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(60_000);
+    });
+    expect(renewServerSession).toHaveBeenCalledTimes(2);
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Sign in with a code instead" }),
+    );
+    await act(async () => answerRetry({ outcome: "renewed" }));
+
+    expect(replace).not.toHaveBeenCalled();
+    expect(screen.getByLabelText("Pairing code")).toBeTruthy();
+  });
+});

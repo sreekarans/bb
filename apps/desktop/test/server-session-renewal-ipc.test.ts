@@ -172,3 +172,38 @@ describe("renewing a window's session through the desktop bridge", () => {
     });
   }, 30_000);
 });
+
+describe("who may ask for a renewal", () => {
+  function renewalHandler() {
+    const handler = electron.handlers.get("bb-desktop:renew-server-session");
+    if (handler === undefined) throw new Error("renewal handler missing");
+    return handler;
+  }
+
+  it("refuses a web contents that isn't a bb window", async () => {
+    const { fetchImpl, keeper } = await signedInKeeper();
+    await loadBridge(() => keeper);
+    const mainFrame = { origin: ORIGIN };
+
+    await expect(
+      renewalHandler()({
+        sender: { id: 7, mainFrame },
+        senderFrame: mainFrame,
+      }),
+    ).rejects.toThrow();
+    expect(fetchImpl).not.toHaveBeenCalled();
+  }, 30_000);
+
+  it("refuses a frame inside a bb window, even on the server's origin", async () => {
+    const { fetchImpl, keeper } = await signedInKeeper();
+    await loadBridge(() => keeper);
+
+    await expect(
+      renewalHandler()({
+        sender: { id: WINDOW_ID, mainFrame: { origin: ORIGIN } },
+        senderFrame: { origin: ORIGIN },
+      }),
+    ).rejects.toThrow();
+    expect(fetchImpl).not.toHaveBeenCalled();
+  }, 30_000);
+});

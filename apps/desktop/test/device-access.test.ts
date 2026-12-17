@@ -652,3 +652,210 @@ describe("renewals that overlap the keeper's own refresh", () => {
     ).toBe("DPoP bbt_renewed");
   });
 });
+
+describe("keeper behavior found in the second review round", () => {
+  const mintedCookie = (expiresAt = 3_600_000) =>
+    json({ token: "bbs_old", cookieName: "bb_session_443", expiresAt });
+
+  function recordingTimers() {
+    const pending = new Set<() => void>();
+    return {
+      pending,
+      runAll() {
+        for (const task of [...pending]) {
+          pending.delete(task);
+          task();
+        }
+      },
+      schedule(task: () => void) {
+        pending.add(task);
+        return () => {
+          pending.delete(task);
+        };
+      },
+    };
+  }
+
+  function waitingRequests() {
+    const waiting: {
+      resolve: (response: Response) => void;
+      reject: (error: Error) => void;
+      signal: AbortSignal | undefined;
+    }[] = [];
+    const fetchImpl = vi.fn<DeviceFetch>(
+      (_url, init) =>
+        new Promise<Response>((resolve, reject) =>
+          waiting.push({ resolve, reject, signal: init?.signal ?? undefined }),
+        ),
+    );
+    return {
+      fetchImpl,
+      oldest() {
+        const request = waiting.shift();
+        if (request === undefined) throw new Error("no request is waiting");
+        return request;
+      },
+      peek() {
+        return waiting[0];
+      },
+    };
+  }
+
+  async function keeperFor(args: {
+    fetchImpl: DeviceFetch;
+    timers?: ReturnType<typeof recordingTimers>;
+    now?: () => number;
+  }) {
+    const { store: deviceStore } = store();
+    await deviceStore.write(ORIGIN, credential({ credentialId: "acc_old" }));
+    const jar = cookieJar();
+    const onRevoked = vi.fn();
+    const keeper = createDeviceSessionKeeper({
+      cookieJar: jar,
+      fetchImpl: args.fetchImpl,
+      logWarning: () => {},
+      now: args.now ?? (() => 0),
+      onRevoked,
+      origin: ORIGIN,
+      schedule: (args.timers ?? recordingTimers()).schedule,
+      store: deviceStore,
+    });
+    return { deviceStore, jar, keeper, onRevoked };
+  }
+
+  it("doesn't write the old sign-in's cookie when its mint answers after a new sign-in", async () => {
+    const network = waitingRequests();
+    const { deviceStore, jar, keeper } = await keeperFor({
+      fetchImpl: network.fetchImpl,
+    });
+
+    const renewal = keeper.renewBrowserSession();
+    await vi.waitFor(() => expect(network.fetchImpl).toHaveBeenCalled());
+    await deviceStore.write(ORIGIN, credential({ credentialId: "acc_new" }));
+    network.oldest().resolve(mintedCookie());
+
+    expect((await renewal).kind).toBe("failed");
+    expect(jar.sets).toEqual([]);
+    expect((await deviceStore.read(ORIGIN))?.credentialId).toBe("acc_new");
+  });
+
+  it("doesn't report a revocation when the old sign-in's mint is refused after a new sign-in", async () => {
+    const network = waitingRequests();
+    const { deviceStore, keeper, onRevoked } = await keeperFor({
+      fetchImpl: network.fetchImpl,
+    });
+
+    const renewal = keeper.renewBrowserSession();
+    await vi.waitFor(() => expect(network.fetchImpl).toHaveBeenCalled());
+    await deviceStore.write(ORIGIN, credential({ credentialId: "acc_new" }));
+    network
+      .oldest()
+      .resolve(json({ code: "unauthenticated", message: "revoked" }, 401));
+
+    expect((await renewal).kind).toBe("failed");
+    expect(onRevoked).not.toHaveBeenCalled();
+    expect((await deviceStore.read(ORIGIN))?.credentialId).toBe("acc_new");
+  });
+
+  it("cancels the waiting request when the deadline passes", async () => {
+    const network = waitingRequests();
+    const timers = recordingTimers();
+    const { keeper } = await keeperFor({
+      fetchImpl: network.fetchImpl,
+      timers,
+    });
+
+    const renewal = keeper.renewBrowserSession();
+    await vi.waitFor(() => expect(network.fetchImpl).toHaveBeenCalled());
+    timers.runAll();
+
+    expect((await renewal).kind).toBe("failed");
+    expect(network.peek()?.signal?.aborted).toBe(true);
+  });
+
+  it("cancels the waiting request and answers right away when the keeper stops", async () => {
+    const network = waitingRequests();
+    const { keeper } = await keeperFor({ fetchImpl: network.fetchImpl });
+
+    const renewal = keeper.renewBrowserSession();
+    await vi.waitFor(() => expect(network.fetchImpl).toHaveBeenCalled());
+    keeper.stop();
+
+    expect((await renewal).kind).toBe("failed");
+    expect(network.peek()?.signal?.aborted).toBe(true);
+  });
+
+  it("sends nothing when something asks a stopped keeper to refresh", async () => {
+    const fetchImpl = vi.fn<DeviceFetch>(async () => mintedCookie());
+    const { jar, keeper } = await keeperFor({ fetchImpl });
+    keeper.stop();
+
+    expect((await keeper.refresh()).kind).toBe("failed");
+    expect(fetchImpl).not.toHaveBeenCalled();
+    expect(jar.sets).toEqual([]);
+  });
+
+  it("passes on the keeper's failed refresh instead of starting a second one", async () => {
+    const network = waitingRequests();
+    const { keeper } = await keeperFor({ fetchImpl: network.fetchImpl });
+
+    const wakeRefresh = keeper.refresh();
+    await vi.waitFor(() => expect(network.fetchImpl).toHaveBeenCalledTimes(1));
+    const renewal = keeper.renewBrowserSession();
+    network.oldest().reject(new Error("net::ERR_INTERNET_DISCONNECTED"));
+    await wakeRefresh;
+
+    expect((await renewal).kind).toBe("failed");
+    expect(network.fetchImpl).toHaveBeenCalledTimes(1);
+  });
+
+  it("uses the keeper's mint even when the new cookie expires at the same time as the old one", async () => {
+    let now = 0;
+    const fetchImpl = vi.fn<DeviceFetch>(async () => mintedCookie());
+    const { keeper } = await keeperFor({ fetchImpl, now: () => now });
+    await keeper.refresh();
+    now = 3_600_000 - 10 * 60_000;
+
+    const [wakeRefresh, renewal] = await Promise.all([
+      keeper.refresh(),
+      keeper.renewBrowserSession(),
+    ]);
+
+    expect(wakeRefresh.kind).toBe("active");
+    expect(renewal.kind).toBe("active");
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+  });
+
+  it("stops the keep-alive timer when the server revokes the sign-in", async () => {
+    let revoked = false;
+    const fetchImpl = vi.fn<DeviceFetch>(async () =>
+      revoked
+        ? json({ code: "unauthenticated", message: "revoked" }, 401)
+        : mintedCookie(),
+    );
+    const timers = recordingTimers();
+    const { keeper } = await keeperFor({ fetchImpl, timers });
+    await keeper.refresh();
+    expect(timers.pending.size).toBe(1);
+    revoked = true;
+
+    expect((await keeper.renewBrowserSession()).kind).toBe("revoked");
+    expect(timers.pending.size).toBe(0);
+  });
+
+  it("sends the window to the code form and keeps the sign-in when the server needs HTTPS", async () => {
+    const fetchImpl = vi.fn<DeviceFetch>(async () =>
+      json({ code: "credential_requires_https", message: "needs https" }, 401),
+    );
+    const timers = recordingTimers();
+    const { deviceStore, keeper } = await keeperFor({ fetchImpl, timers });
+
+    const outcome = await keeper.renewBrowserSession();
+
+    expect(serverSessionRenewalResult(outcome)).toEqual({
+      outcome: "signed-out",
+    });
+    expect((await deviceStore.read(ORIGIN))?.credentialId).toBe("acc_old");
+    expect(timers.pending.size).toBe(0);
+  });
+});

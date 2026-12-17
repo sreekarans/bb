@@ -56,7 +56,7 @@ export interface DeviceCredentialStore {
     credential: StoredDeviceCredential,
   ): Promise<boolean>;
   remove(origin: string): Promise<void>;
-  removeIfCurrent(origin: string, credentialId: string): Promise<void>;
+  removeIfCurrent(origin: string, credentialId: string): Promise<boolean>;
 }
 
 const defaultFs: DeviceCredentialFs = {
@@ -150,10 +150,11 @@ export function createDeviceCredentialStore(args: {
       return serialized(async () => {
         const key = new URL(origin).origin;
         const file = await readAll();
-        if (file.origins[key]?.credentialId !== credentialId) return;
+        if (file.origins[key]?.credentialId !== credentialId) return false;
         const origins = { ...file.origins };
         delete origins[key];
         await writeAll({ origins });
+        return true;
       });
     },
   };
@@ -305,7 +306,35 @@ export type DeviceSessionOutcome =
   | { kind: "active"; accessTokenExpiresAt: number; cookieExpiresAt: number }
   | { kind: "no-credential" }
   | { kind: "revoked" }
+  | { kind: "requires-https" }
   | { kind: "failed"; detail: string };
+
+const SIGNED_IN_AGAIN = {
+  kind: "failed",
+  detail: "this computer signed in again while the old sign-in renewed",
+} as const satisfies DeviceSessionOutcome;
+
+async function refusedDeviceRequest(args: {
+  body: { code: string; message: string };
+  credentialId: string;
+  origin: string;
+  status: number;
+  store: DeviceCredentialStore;
+}): Promise<
+  | { kind: "revoked" }
+  | { kind: "requires-https" }
+  | { kind: "failed"; detail: string }
+> {
+  if (args.status === 401 && args.body.code === "unauthenticated") {
+    return (await args.store.removeIfCurrent(args.origin, args.credentialId))
+      ? { kind: "revoked" }
+      : SIGNED_IN_AGAIN;
+  }
+  if (args.status === 401 && args.body.code === "credential_requires_https") {
+    return { kind: "requires-https" };
+  }
+  return { kind: "failed", detail: `${args.body.code}: ${args.body.message}` };
+}
 
 export function nextKeepAliveDelayMs(args: {
   accessTokenExpiresAt: number;
@@ -327,6 +356,7 @@ async function renewAccessToken(args: {
 }): Promise<
   | { kind: "renewed"; credential: StoredDeviceCredential }
   | { kind: "revoked" }
+  | { kind: "requires-https" }
   | { kind: "failed"; detail: string }
 > {
   const response = await sendDpopRequest({
@@ -338,15 +368,13 @@ async function renewAccessToken(args: {
     url: `${args.origin}/api/v1/access/token`,
   });
   if (!response.ok) {
-    const body = await errorBody(response);
-    if (response.status === 401 && body.code === "unauthenticated") {
-      await args.store.removeIfCurrent(
-        args.origin,
-        args.credential.credentialId,
-      );
-      return { kind: "revoked" };
-    }
-    return { kind: "failed", detail: `${body.code}: ${body.message}` };
+    return refusedDeviceRequest({
+      body: await errorBody(response),
+      credentialId: args.credential.credentialId,
+      origin: args.origin,
+      status: response.status,
+      store: args.store,
+    });
   }
   const parsed = renewedSchema.safeParse(await response.json());
   if (!parsed.success) {
@@ -358,10 +386,7 @@ async function renewAccessToken(args: {
     accessTokenExpiresAt: parsed.data.accessTokenExpiresAt,
   };
   if (!(await args.store.writeIfCurrent(args.origin, credential))) {
-    return {
-      kind: "failed",
-      detail: "this computer signed in again while the old sign-in renewed",
-    };
+    return SIGNED_IN_AGAIN;
   }
   return { kind: "renewed", credential };
 }
@@ -426,16 +451,22 @@ export async function refreshDeviceSession(args: {
       response = await mintBrowserSession(credential);
     }
     if (!response.ok) {
-      const body = await errorBody(response);
-      if (response.status === 401 && body.code === "unauthenticated") {
-        await args.store.removeIfCurrent(origin, credential.credentialId);
-        return { kind: "revoked" };
-      }
-      return { kind: "failed", detail: `${body.code}: ${body.message}` };
+      return await refusedDeviceRequest({
+        body: await errorBody(response),
+        credentialId: credential.credentialId,
+        origin,
+        status: response.status,
+        store: args.store,
+      });
     }
     const cookie = browserCookieSchema.safeParse(await response.json());
     if (!cookie.success) {
       return { kind: "failed", detail: "unexpected browser session response" };
+    }
+    if (
+      (await args.store.read(origin))?.credentialId !== credential.credentialId
+    ) {
+      return SIGNED_IN_AGAIN;
     }
     await args.cookieJar.set({
       expirationDate: cookie.data.expiresAt / 1000,
@@ -471,6 +502,7 @@ export function serverSessionRenewalResult(
       return { outcome: "failed" };
     case "no-credential":
     case "revoked":
+    case "requires-https":
       return { outcome: "signed-out" };
   }
 }
@@ -497,8 +529,19 @@ export function createDeviceSessionKeeper(args: {
   let cancelTimer: (() => void) | null = null;
   let stopped = false;
   let inFlight: Promise<DeviceSessionOutcome> | null = null;
-  let renewing: Promise<DeviceSessionOutcome> | null = null;
   let mintCount = 0;
+  let cancelCurrent: (() => void) | null = null;
+  const stoppedOutcome = {
+    kind: "failed",
+    detail: "the sign-in keeper stopped",
+  } as const satisfies DeviceSessionOutcome;
+  const countingCookieJar: SessionCookieJar = {
+    get: (filter) => args.cookieJar.get(filter),
+    async set(details) {
+      await args.cookieJar.set(details);
+      mintCount += 1;
+    },
+  };
 
   const scheduleNext = (delayMs: number): void => {
     cancelTimer?.();
@@ -512,18 +555,24 @@ export function createDeviceSessionKeeper(args: {
     const controller = new AbortController();
     let cancelDeadline = (): void => {};
     const deadline = new Promise<DeviceSessionOutcome>((resolve) => {
-      cancelDeadline = args.schedule(() => {
+      const giveUp = (outcome: DeviceSessionOutcome): void => {
         controller.abort();
-        resolve({
-          kind: "failed",
-          detail: `no answer within ${DEVICE_SESSION_REQUEST_TIMEOUT_MS / 1000}s`,
-        });
-      }, DEVICE_SESSION_REQUEST_TIMEOUT_MS);
+        resolve(outcome);
+      };
+      cancelDeadline = args.schedule(
+        () =>
+          giveUp({
+            kind: "failed",
+            detail: `no answer within ${DEVICE_SESSION_REQUEST_TIMEOUT_MS / 1000}s`,
+          }),
+        DEVICE_SESSION_REQUEST_TIMEOUT_MS,
+      );
+      cancelCurrent = () => giveUp(stoppedOutcome);
     });
     return Promise.race([
       refreshDeviceSession({
         cookieExpiresAt,
-        cookieJar: args.cookieJar,
+        cookieJar: countingCookieJar,
         fetchImpl: (input, init) =>
           args.fetchImpl(input, { ...init, signal: controller.signal }),
         now: args.now,
@@ -531,16 +580,17 @@ export function createDeviceSessionKeeper(args: {
         store: args.store,
       }),
       deadline,
-    ]).finally(() => cancelDeadline());
+    ]).finally(() => {
+      cancelDeadline();
+      cancelCurrent = null;
+    });
   };
 
   const run = async (): Promise<DeviceSessionOutcome> => {
-    const sentCookieExpiresAt = cookieExpiresAt;
     const outcome = await refreshWithDeadline();
     if (stopped) return outcome;
     switch (outcome.kind) {
       case "active":
-        if (outcome.cookieExpiresAt !== sentCookieExpiresAt) mintCount += 1;
         cookieExpiresAt = outcome.cookieExpiresAt;
         scheduleNext(
           nextKeepAliveDelayMs({
@@ -558,16 +608,29 @@ export function createDeviceSessionKeeper(args: {
         break;
       case "revoked":
         cookieExpiresAt = null;
+        cancelTimer?.();
+        cancelTimer = null;
         args.onRevoked();
+        break;
+      case "requires-https":
+        args.logWarning(
+          `[desktop] the sign-in for ${origin} only works over HTTPS, and the server now sees plain HTTP`,
+        );
+        cookieExpiresAt = null;
+        cancelTimer?.();
+        cancelTimer = null;
         break;
       case "no-credential":
         cookieExpiresAt = null;
+        cancelTimer?.();
+        cancelTimer = null;
         break;
     }
     return outcome;
   };
 
   const refresh = (): Promise<DeviceSessionOutcome> => {
+    if (stopped) return Promise.resolve(stoppedOutcome);
     if (inFlight !== null) return inFlight;
     inFlight = run().finally(() => {
       inFlight = null;
@@ -578,30 +641,22 @@ export function createDeviceSessionKeeper(args: {
   return {
     origin,
     refresh,
-    renewBrowserSession() {
-      if (renewing !== null) return renewing;
-      renewing = (async (): Promise<DeviceSessionOutcome> => {
-        const mintsBefore = mintCount;
-        while (inFlight !== null) {
-          const outcome = await inFlight;
-          if (outcome.kind === "active" && mintCount !== mintsBefore) {
-            return outcome;
-          }
+    async renewBrowserSession() {
+      const mintsBefore = mintCount;
+      while (inFlight !== null) {
+        const outcome = await inFlight;
+        if (outcome.kind !== "active" || mintCount !== mintsBefore) {
+          return outcome;
         }
-        if (stopped) {
-          return { kind: "failed", detail: "the sign-in keeper stopped" };
-        }
-        cookieExpiresAt = null;
-        return refresh();
-      })().finally(() => {
-        renewing = null;
-      });
-      return renewing;
+      }
+      if (!stopped) cookieExpiresAt = null;
+      return refresh();
     },
     stop() {
       stopped = true;
       cancelTimer?.();
       cancelTimer = null;
+      cancelCurrent?.();
     },
   };
 }
