@@ -528,3 +528,127 @@ describe("renewals racing a new sign-in, another window or a stalled server", ()
     expect((await renewal).kind).toBe("failed");
   });
 });
+
+describe("renewals that overlap the keeper's own refresh", () => {
+  function waitingNetwork() {
+    const answers: {
+      resolve: (response: Response) => void;
+      reject: (error: Error) => void;
+    }[] = [];
+    const fetchImpl = vi.fn<DeviceFetch>(
+      () =>
+        new Promise<Response>((resolve, reject) =>
+          answers.push({ resolve, reject }),
+        ),
+    );
+    const next = () => {
+      const answer = answers.shift();
+      if (answer === undefined) throw new Error("no request is waiting");
+      return answer;
+    };
+    return { fetchImpl, next };
+  }
+
+  function keeperWith(fetchImpl: DeviceFetch, jar = cookieJar()) {
+    const { store: deviceStore } = store();
+    return {
+      jar,
+      deviceStore,
+      keeper: createDeviceSessionKeeper({
+        cookieJar: jar,
+        fetchImpl,
+        logWarning: () => {},
+        now: () => 0,
+        onRevoked: () => {},
+        origin: ORIGIN,
+        schedule: () => () => {},
+        store: deviceStore,
+      }),
+    };
+  }
+
+  it("uses the cookie the keeper is already minting instead of minting another", async () => {
+    const network = waitingNetwork();
+    const { jar, deviceStore, keeper } = keeperWith(network.fetchImpl);
+    await deviceStore.write(ORIGIN, credential());
+
+    const wakeRefresh = keeper.refresh();
+    await vi.waitFor(() => expect(network.fetchImpl).toHaveBeenCalledTimes(1));
+    const renewal = keeper.renewBrowserSession();
+    network.next().resolve(
+      json({
+        token: "bbs_child",
+        cookieName: "bb_session_443",
+        expiresAt: 3_600_000,
+      }),
+    );
+
+    expect((await wakeRefresh).kind).toBe("active");
+    expect((await renewal).kind).toBe("active");
+    expect(network.fetchImpl).toHaveBeenCalledTimes(1);
+    expect(jar.sets).toHaveLength(1);
+  });
+
+  it("sends no request for a renewal that was waiting when the keeper stopped", async () => {
+    const network = waitingNetwork();
+    const { deviceStore, keeper } = keeperWith(network.fetchImpl);
+    await deviceStore.write(ORIGIN, credential());
+
+    const wakeRefresh = keeper.refresh();
+    await vi.waitFor(() => expect(network.fetchImpl).toHaveBeenCalledTimes(1));
+    const renewal = keeper.renewBrowserSession();
+    keeper.stop();
+    network.next().reject(new Error("net::ERR_NETWORK_CHANGED"));
+    await wakeRefresh;
+
+    expect((await renewal).kind).toBe("failed");
+    expect(network.fetchImpl).toHaveBeenCalledTimes(1);
+  });
+
+  it("renews the token and mints again when the server says the token expired before this computer's clock does", async () => {
+    const { store: deviceStore } = store();
+    await deviceStore.write(
+      ORIGIN,
+      credential({ accessTokenExpiresAt: 10_000_000 }),
+    );
+    let mints = 0;
+    const fetchImpl = vi.fn<DeviceFetch>(async (url) => {
+      if (url.endsWith("/api/v1/access/token")) {
+        return json({
+          accessToken: "bbt_renewed",
+          accessTokenExpiresAt: 20_000_000,
+        });
+      }
+      mints += 1;
+      return mints === 1
+        ? json({ code: "access_token_expired", message: "expired" }, 401)
+        : json({
+            token: "bbs_child",
+            cookieName: "bb_session_443",
+            expiresAt: 3_600_000,
+          });
+    });
+    const jar = cookieJar();
+
+    const outcome = await refreshDeviceSession({
+      cookieExpiresAt: null,
+      cookieJar: jar,
+      fetchImpl,
+      now: () => 0,
+      origin: ORIGIN,
+      store: deviceStore,
+    });
+
+    expect(outcome).toEqual({
+      kind: "active",
+      accessTokenExpiresAt: 20_000_000,
+      cookieExpiresAt: 3_600_000,
+    });
+    expect(jar.sets).toHaveLength(1);
+    expect(
+      new Headers(fetchImpl.mock.calls.at(-1)?.[1]?.headers).get(
+        "authorization",
+      ),
+    ).toBe("DPoP bbt_renewed");
+  });
+});

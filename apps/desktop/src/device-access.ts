@@ -401,14 +401,30 @@ export async function refreshDeviceSession(args: {
         cookieExpiresAt: args.cookieExpiresAt,
       };
     }
-    const response = await sendDpopRequest({
-      accessToken: credential.accessToken,
-      bindAccessToken: true,
-      fetchImpl: args.fetchImpl,
-      method: "POST",
-      signer: createNodeDpopSigner(credential.privateJwk),
-      url: `${origin}/api/v1/access/device-browser-sessions`,
-    });
+    const mintBrowserSession = (bound: StoredDeviceCredential) =>
+      sendDpopRequest({
+        accessToken: bound.accessToken,
+        bindAccessToken: true,
+        fetchImpl: args.fetchImpl,
+        method: "POST",
+        signer: createNodeDpopSigner(bound.privateJwk),
+        url: `${origin}/api/v1/access/device-browser-sessions`,
+      });
+    let response = await mintBrowserSession(credential);
+    if (
+      response.status === 401 &&
+      (await errorBody(response)).code === "access_token_expired"
+    ) {
+      const renewed = await renewAccessToken({
+        credential,
+        fetchImpl: args.fetchImpl,
+        origin,
+        store: args.store,
+      });
+      if (renewed.kind !== "renewed") return renewed;
+      credential = renewed.credential;
+      response = await mintBrowserSession(credential);
+    }
     if (!response.ok) {
       const body = await errorBody(response);
       if (response.status === 401 && body.code === "unauthenticated") {
@@ -482,6 +498,7 @@ export function createDeviceSessionKeeper(args: {
   let stopped = false;
   let inFlight: Promise<DeviceSessionOutcome> | null = null;
   let renewing: Promise<DeviceSessionOutcome> | null = null;
+  let mintCount = 0;
 
   const scheduleNext = (delayMs: number): void => {
     cancelTimer?.();
@@ -518,10 +535,12 @@ export function createDeviceSessionKeeper(args: {
   };
 
   const run = async (): Promise<DeviceSessionOutcome> => {
+    const sentCookieExpiresAt = cookieExpiresAt;
     const outcome = await refreshWithDeadline();
     if (stopped) return outcome;
     switch (outcome.kind) {
       case "active":
+        if (outcome.cookieExpiresAt !== sentCookieExpiresAt) mintCount += 1;
         cookieExpiresAt = outcome.cookieExpiresAt;
         scheduleNext(
           nextKeepAliveDelayMs({
@@ -561,8 +580,17 @@ export function createDeviceSessionKeeper(args: {
     refresh,
     renewBrowserSession() {
       if (renewing !== null) return renewing;
-      renewing = (async () => {
-        if (inFlight !== null) await inFlight;
+      renewing = (async (): Promise<DeviceSessionOutcome> => {
+        const mintsBefore = mintCount;
+        while (inFlight !== null) {
+          const outcome = await inFlight;
+          if (outcome.kind === "active" && mintCount !== mintsBefore) {
+            return outcome;
+          }
+        }
+        if (stopped) {
+          return { kind: "failed", detail: "the sign-in keeper stopped" };
+        }
         cookieExpiresAt = null;
         return refresh();
       })().finally(() => {

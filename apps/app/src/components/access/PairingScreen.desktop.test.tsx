@@ -229,3 +229,41 @@ describe("PairingScreen in the desktop app, after a renewal reload", () => {
     expect(screen.getByLabelText("Pairing code")).toBeTruthy();
   });
 });
+
+describe("PairingScreen in the desktop app, waiting for an answer", () => {
+  it("shows the code form only after the desktop app says this computer has no sign-in", async () => {
+    stubLocation();
+    let answer: (result: BbDesktopRenewServerSessionResult) => void = () => {};
+    const renewServerSession = vi.fn<RenewServerSession>(
+      () =>
+        new Promise((resolve) => {
+          answer = resolve;
+        }),
+    );
+    installDesktopApp(renewServerSession);
+
+    renderPairingScreen();
+
+    expect(screen.getByText("Reconnecting to bb…")).toBeTruthy();
+    expect(screen.queryByLabelText("Pairing code")).toBeNull();
+    await act(async () => answer({ outcome: "signed-out" }));
+    expect(screen.getByLabelText("Pairing code")).toBeTruthy();
+    expect(renewServerSession).toHaveBeenCalledTimes(1);
+  });
+
+  it("explains the HTTPS sign-in right away instead of reconnecting", () => {
+    stubLocation();
+    const renewServerSession = vi.fn<RenewServerSession>(async () => ({
+      outcome: "failed",
+    }));
+    installDesktopApp(renewServerSession);
+    const { wrapper } = createQueryClientTestHarness();
+
+    render(<PairingScreen reason="credential_requires_https" />, { wrapper });
+
+    expect(screen.getByLabelText("Pairing code")).toBeTruthy();
+    expect(screen.getByText(/This browser signed in over HTTPS/u)).toBeTruthy();
+    expect(screen.queryByText("Reconnecting to bb…")).toBeNull();
+    expect(renewServerSession).not.toHaveBeenCalled();
+  });
+});

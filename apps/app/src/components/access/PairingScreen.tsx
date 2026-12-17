@@ -172,7 +172,8 @@ export function PairingScreen(props: PairingScreenProps) {
   if (shell?.handshake.deviceAccess === "sign-in") {
     return <NativeShellSignIn shell={shell} />;
   }
-  return renewDesktopSession === null ? (
+  return renewDesktopSession === null ||
+    props.reason === "credential_requires_https" ? (
     <CodePairingScreen {...props} />
   ) : (
     <DesktopSignIn {...props} renew={renewDesktopSession} />
