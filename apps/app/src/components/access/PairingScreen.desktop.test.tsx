@@ -192,20 +192,21 @@ describe("PairingScreen in the desktop app, after a renewal reload", () => {
 
   it("keeps a message link when it reloads", async () => {
     const replace = vi.fn();
+    const reload = vi.fn();
     vi.spyOn(window, "location", "get").mockReturnValue({
       ...window.location,
       pathname: "/threads/thr_1",
       search: "",
       hash: "#msg=42",
+      reload,
       replace,
     });
     installDesktopApp(async () => ({ outcome: "renewed" }));
 
     renderPairingScreen();
 
-    await waitFor(() =>
-      expect(replace).toHaveBeenCalledWith("/threads/thr_1#msg=42"),
-    );
+    await waitFor(() => expect(reload).toHaveBeenCalledTimes(1));
+    expect(replace).not.toHaveBeenCalled();
   });
 
   it("stops trying once the person chooses to sign in with a code", async () => {

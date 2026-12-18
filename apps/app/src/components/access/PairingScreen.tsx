@@ -34,8 +34,14 @@ interface PairingScreenProps {
 }
 
 function returnPath(): string {
-  const { pathname, search, hash } = window.location;
-  return pathname === PAIR_ROUTE_PATH ? "/" : `${pathname}${search}${hash}`;
+  const { pathname, search } = window.location;
+  return pathname === PAIR_ROUTE_PATH ? "/" : `${pathname}${search}`;
+}
+
+function reloadSamePage(): void {
+  const { hash, pathname } = window.location;
+  if (pathname !== PAIR_ROUTE_PATH && hash.length > 0) window.location.reload();
+  else window.location.replace(returnPath());
 }
 
 const renewedSessionSchema = z.object({ renewed: z.boolean() });
@@ -119,7 +125,7 @@ function DesktopReconnecting({
           ) {
             onSignedOut();
           } else {
-            window.location.replace(returnPath());
+            reloadSamePage();
           }
         });
     };
